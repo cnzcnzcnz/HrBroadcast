@@ -45,9 +45,11 @@ import androidx.health.services.client.data.ExerciseType
 import androidx.health.services.client.data.ExerciseUpdate
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.guava.await
 import kotlinx.coroutines.launch
@@ -72,6 +74,9 @@ class HrService : Service() {
         /** If true, also starts a Health Services exercise session. Off by default (SensorManager only). */
         private const val USE_EXERCISE = false
 
+        /** Duration of initial fast advertising before stepping down to balanced mode. */
+        private const val ADV_BURST_MS = 30_000L
+
         private val HR_SERVICE: UUID = UUID.fromString("0000180d-0000-1000-8000-00805f9b34fb")
         private val HR_MEASUREMENT: UUID = UUID.fromString("00002a37-0000-1000-8000-00805f9b34fb")
         private val BODY_SENSOR_LOCATION: UUID = UUID.fromString("00002a38-0000-1000-8000-00805f9b34fb")
@@ -91,7 +96,12 @@ class HrService : Service() {
     private var hrChar: BluetoothGattCharacteristic? = null
     private val connected = mutableSetOf<BluetoothDevice>()
     private val subscribed = mutableSetOf<BluetoothDevice>()
+    @Volatile
+    private var subscribedSnapshot: List<BluetoothDevice> = emptyList()
     private var advertising = false
+    private var currentAdvMode: Int? = null
+    private var burstUntilMs = 0L
+    private var advStepDownJob: Job? = null
 
     // --- Exercise ---
     private val exerciseClient by lazy { HealthServices.getClient(this).exerciseClient }
@@ -280,7 +290,8 @@ class HrService : Service() {
             ?: sm.getDefaultSensor(Sensor.TYPE_HEART_RATE)
             ?: error("No heart rate sensor")
         lastSensorAt = 0L
-        val ok = sm.registerListener(sensorListener, sensor, SensorManager.SENSOR_DELAY_UI)
+        // SENSOR_DELAY_NORMAL (200 ms) avoids excessive HAL polling vs UI (66 ms) while maxReportLatencyUs=0 keeps 0 batch delay
+        val ok = sm.registerListener(sensorListener, sensor, SensorManager.SENSOR_DELAY_NORMAL, 0)
         if (!ok) error("Could not register the heart rate sensor")
     }
 
@@ -331,7 +342,10 @@ class HrService : Service() {
     private val gattCallback = object : BluetoothGattServerCallback() {
         override fun onServiceAdded(status: Int, service: BluetoothGattService) {
             if (status == BluetoothGatt.GATT_SUCCESS && service.uuid == HR_SERVICE) {
-                startAdvertising()
+                scope.launch {
+                    burstUntilMs = SystemClock.elapsedRealtime() + ADV_BURST_MS
+                    syncAdvertising(forceRestart = false)
+                }
             } else {
                 HrState.state.update { it.copy(status = "Service registration failed ($status)") }
             }
@@ -341,12 +355,19 @@ class HrService : Service() {
             if (newState == BluetoothProfile.STATE_CONNECTED) {
                 synchronized(lock) { connected.add(device) }
             } else {
+                val becameEmpty: Boolean
                 synchronized(lock) {
+                    val wasEmpty = subscribed.isEmpty()
                     connected.remove(device)
                     subscribed.remove(device)
+                    subscribedSnapshot = subscribed.toList()
+                    becameEmpty = !wasEmpty && subscribed.isEmpty()
                 }
                 // Some devices stop advertising once connected, so restart on disconnect
-                restartAdvertising()
+                scope.launch {
+                    if (becameEmpty) burstUntilMs = SystemClock.elapsedRealtime() + ADV_BURST_MS
+                    syncAdvertising(forceRestart = true)
+                }
             }
             publishCounts()
         }
@@ -358,9 +379,19 @@ class HrService : Service() {
             var ok = false
             if (descriptor.uuid == CCCD && value != null && value.size == 2) {
                 val enable = value[0].toInt() == 0x01 && value[1].toInt() == 0x00
-                synchronized(lock) { if (enable) subscribed.add(device) else subscribed.remove(device) }
+                val becameEmpty: Boolean
+                synchronized(lock) {
+                    val wasEmpty = subscribed.isEmpty()
+                    if (enable) subscribed.add(device) else subscribed.remove(device)
+                    subscribedSnapshot = subscribed.toList()
+                    becameEmpty = !wasEmpty && subscribed.isEmpty()
+                }
                 ok = true
                 publishCounts()
+                scope.launch {
+                    if (becameEmpty) burstUntilMs = SystemClock.elapsedRealtime() + ADV_BURST_MS
+                    syncAdvertising(forceRestart = false)
+                }
             }
             if (responseNeeded) {
                 gattServer?.sendResponse(
@@ -412,16 +443,52 @@ class HrService : Service() {
                 return
             }
             advertising = false
+            currentAdvMode = null
             Log.e(TAG, "advertising failed: $errorCode")
             HrState.state.update { it.copy(status = "Advertising failed ($errorCode)") }
         }
     }
 
-    private fun startAdvertising() {
+    /**
+     * Adapts BLE advertising cadence to connection state without affecting HR latency:
+     * - Initial/reconnect burst (30 s): LOW_LATENCY (~100 ms) for instant discovery
+     * - Idle waiting: BALANCED (~250 ms) to cut advertising radio power by ~60%
+     * - While subscribed: LOW_POWER (~1000 ms) to cut advertising power by ~90% while remaining discoverable
+     */
+    private fun syncAdvertising(forceRestart: Boolean) {
+        if (stopping || !started) return
         val adv = advertiser ?: return
-        if (advertising) return
+
+        val hasSubscribers = subscribedSnapshot.isNotEmpty()
+        val now = SystemClock.elapsedRealtime()
+        val desiredMode = when {
+            hasSubscribers -> AdvertiseSettings.ADVERTISE_MODE_LOW_POWER
+            now < burstUntilMs -> AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY
+            else -> AdvertiseSettings.ADVERTISE_MODE_BALANCED
+        }
+
+        if (desiredMode == AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY) {
+            val remainingMs = (burstUntilMs - now).coerceAtLeast(1L)
+            advStepDownJob?.cancel()
+            advStepDownJob = scope.launch {
+                delay(remainingMs)
+                syncAdvertising(forceRestart = false)
+            }
+        } else {
+            advStepDownJob?.cancel()
+            advStepDownJob = null
+        }
+
+        if (!forceRestart && advertising && currentAdvMode == desiredMode) return
+
+        if (advertising || forceRestart) {
+            runCatching { adv.stopAdvertising(advCallback) }
+            advertising = false
+        }
+        currentAdvMode = desiredMode
+
         val settings = AdvertiseSettings.Builder()
-            .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_LATENCY)
+            .setAdvertiseMode(desiredMode)
             .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_MEDIUM)
             .setConnectable(true)
             .setTimeout(0)
@@ -434,13 +501,6 @@ class HrService : Service() {
             .setIncludeDeviceName(true)
             .build()
         adv.startAdvertising(settings, data, scanResponse, advCallback)
-    }
-
-    private fun restartAdvertising() {
-        if (stopping) return
-        runCatching { advertiser?.stopAdvertising(advCallback) }
-        advertising = false
-        startAdvertising()
     }
 
     private fun publishCounts() {
@@ -458,11 +518,12 @@ class HrService : Service() {
 
     @Suppress("DEPRECATION")
     private fun notifyHr(bpm: Int) {
+        val targets = subscribedSnapshot
+        if (targets.isEmpty()) return
         val ch = hrChar ?: return
         val server = gattServer ?: return
         // Flags=0x00: heart rate value is uint8
         val value = byteArrayOf(0x00, bpm.coerceIn(0, 255).toByte())
-        val targets = synchronized(lock) { subscribed.toList() }
         for (d in targets) {
             try {
                 if (Build.VERSION.SDK_INT >= 33) {
@@ -482,20 +543,26 @@ class HrService : Service() {
     private fun shutdown(keepStatus: Boolean = false) {
         if (stopping) return
         stopping = true
+        advStepDownJob?.cancel()
+        advStepDownJob = null
         scope.launch(NonCancellable) {
             if (exerciseStarted) {
                 runCatching { exerciseClient.endExerciseAsync().await() }
                 exerciseStarted = false
             }
-            runCatching { exerciseClient.clearUpdateCallbackAsync(updateCallback).await() }
+            if (USE_EXERCISE) {
+                runCatching { exerciseClient.clearUpdateCallbackAsync(updateCallback).await() }
+            }
             stopSensor()
             runCatching { advertiser?.stopAdvertising(advCallback) }
             advertising = false
+            currentAdvMode = null
             runCatching { gattServer?.close() }
             gattServer = null
             synchronized(lock) {
                 connected.clear()
                 subscribed.clear()
+                subscribedSnapshot = emptyList()
             }
             wakeLock?.let { if (it.isHeld) it.release() }
             wakeLock = null
